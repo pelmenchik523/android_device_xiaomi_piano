@@ -171,11 +171,22 @@ blob_fixups: blob_fixups_user_type = {
     'vendor/lib64/hw/libaudiocorehal.qti.so': blob_fixup()
         .replace_needed('android.hardware.audio.core.sounddose-V1-ndk.so', 'android.hardware.audio.core.sounddose-V2-ndk_xiaomi.so'),
     # Lower the PAL log level so low latency playback stops flooding logcat.
+    # Disable speaker protection/CPS on piano (fs19xx amps, no WSA/VI CPS path):
+    # stock RM enables CPS and PAL sends CPS/SW calibration payloads that APM
+    # rejects with AR_EBADPARAM (-22) on this hardware.
     (
         'odm/etc/audio/sku_sun/resourcemanager_sun_mtp.xml',
         'vendor/etc/audio/sku_sun/resourcemanager_sun_mtp.xml',
     ): blob_fixup()
-        .regex_replace('logging_level" value ="0x7"', 'logging_level" value ="0x3"'),
+        .regex_replace('logging_level" value ="0x7"', 'logging_level" value ="0x3"')
+        .regex_replace(
+            r'(<speaker_protection_enabled>)1(</speaker_protection_enabled>)',
+            r'\g<1>0\g<2>',
+        )
+        .regex_replace(
+            r'(<cps_mode>)2(</cps_mode>)',
+            r'\g<1>0\g<2>',
+        ),
     # Stub memLoggerEnqueue with "return 0": it looks up an uninitialized
     # mutex and floods logcat with COMU errors while audio renders.
     'vendor/lib64/libarmemlog.so': blob_fixup()
