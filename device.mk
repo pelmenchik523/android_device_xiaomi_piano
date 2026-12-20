@@ -5,6 +5,14 @@
 
 LOCAL_PATH := device/xiaomi/piano
 
+# OTA
+# Feed layout in the ota repository: <variant>/<rom>/builds. Override from the
+# environment when building another ROM or a gapps flavour, see docs/OTA.md.
+PIANO_OTA_VARIANT ?= vanilla
+PIANO_OTA_ROM ?= lineage
+PRODUCT_PROPERTY_OVERRIDES += \
+    lineage.updater.uri=https://pelmenchik523.github.io/ota/$(PIANO_OTA_VARIANT)/$(PIANO_OTA_ROM)/builds
+
 # Generic ramdisk allow list
 $(call inherit-product, $(SRC_TARGET_DIR)/product/generic_ramdisk.mk)
 

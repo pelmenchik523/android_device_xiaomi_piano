@@ -28,6 +28,10 @@ m bacon
 
 Release builds set `PIANO_AVB_KEY_PATH`; otherwise the AOSP test key is used.
 
+Unofficial OTA updates are served from the [ota](https://github.com/pelmenchik523/ota)
+repository; [docs/OTA.md](docs/OTA.md) covers the feed, release keys and the
+build workflow.
+
 ## Open replacements for Xiaomi services
 
 | Service | Replaces | Notes |

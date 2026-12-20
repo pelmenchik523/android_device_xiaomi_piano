@@ -12,6 +12,7 @@ $(call inherit-product, vendor/custom/config/common_full_tablet_wifionly.mk)
 TARGET_SCREEN_WIDTH := 3200
 
 # Inherit from piano device
+PIANO_OTA_ROM ?= pixelos
 $(call inherit-product, device/xiaomi/piano/device.mk)
 
 # Release keys, when present.

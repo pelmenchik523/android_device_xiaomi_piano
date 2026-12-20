@@ -1,6 +1,7 @@
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/full_base.mk)
 
+PIANO_OTA_ROM ?= lineage
 $(call inherit-product, device/xiaomi/piano/device.mk)
 
 # The stock sound stack is Dolby.

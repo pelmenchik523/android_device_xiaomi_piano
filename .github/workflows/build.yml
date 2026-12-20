@@ -1,0 +1,254 @@
+name: Build
+
+# Builds LineageOS 24 (or another ROM using this tree) for the Xiaomi Pad 8 Pro
+# (piano), uploads the zip to the SourceForge project and refreshes the matching
+# OTA feed (<variant>/<rom>/builds).  A full tree needs ~200 GB and several
+# hours, so this runs on a self-hosted runner with a persistent source tree by
+# default; point BUILD_RUNNER at a larger hosted runner if you have one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom:
+        description: 'ROM folder in the OTA feed (lineage, crdroid, mistos, infinityx, ...)'
+        default: lineage
+      variant:
+        description: 'gapps or vanilla'
+        type: choice
+        options: [vanilla, gapps]
+        default: vanilla
+      lunch:
+        description: 'lunch target'
+        default: lineage_piano-cp2a-userdebug
+      release_type:
+        description: 'LINEAGE_BUILDTYPE (UNOFFICIAL, NIGHTLY, ...)'
+        default: UNOFFICIAL
+      build_env:
+        description: 'Extra KEY=VALUE lines for the build, e.g. WITH_GMS=true'
+        default: ''
+      upload:
+        description: 'Upload the zip to SourceForge and update the OTA feed'
+        type: boolean
+        default: true
+      sync:
+        description: 'Run repo sync before building'
+        type: boolean
+        default: true
+      clean:
+        description: 'Delete the source tree first (full re-sync)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DEVICE: piano
+  MANIFEST_BRANCH: lineage-24.0
+  MANIFESTS_REPO: xiaomi-pad-8-pro-development/local_manifests
+  MANIFESTS_BRANCH: seventeen
+  SF_PROJECT: ${{ vars.SF_PROJECT || 'piano-ota' }}
+  OTA_REPO: ${{ vars.OTA_REPO || 'pelmenchik523/ota' }}
+
+jobs:
+  build:
+    runs-on: ${{ vars.BUILD_RUNNER || 'self-hosted' }}
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device-src
+
+      - name: Source
+        env:
+          SRC_DIR: ${{ vars.ANDROID_SRC_DIR }}
+        run: |
+          set -eo pipefail
+          SRC="${SRC_DIR:-$HOME/lineage}"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+
+          if [ "${{ inputs.clean }}" = "true" ]; then
+            rm -rf "$SRC"
+          fi
+          mkdir -p "$SRC"
+          cd "$SRC"
+
+          if ! command -v repo >/dev/null; then
+            mkdir -p "$HOME/bin"
+            curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
+              -o "$HOME/bin/repo"
+            chmod +x "$HOME/bin/repo"
+            echo "$HOME/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/bin:$PATH"
+          fi
+
+          if [ ! -d .repo ]; then
+            repo init -u https://github.com/LineageOS/android.git \
+              -b "$MANIFEST_BRANCH" --git-lfs --no-clone-bundle
+          fi
+
+          rm -rf .repo/local_manifests
+          git clone --depth 1 -b "$MANIFESTS_BRANCH" \
+            "https://github.com/$MANIFESTS_REPO" .repo/local_manifests
+
+          if [ "${{ inputs.sync }}" = "true" ]; then
+            repo sync -c -j"$(nproc)" --force-sync --no-tags --no-clone-bundle
+          fi
+
+          # The checked out tree wins over the one repo just synced.
+          mkdir -p device/xiaomi/piano
+          rsync -a --delete --exclude .git \
+            "$GITHUB_WORKSPACE/device-src/" device/xiaomi/piano/
+
+      - name: Signing keys
+        env:
+          SIGNING_KEYS_B64: ${{ secrets.SIGNING_KEYS_B64 }}
+        run: |
+          set -eo pipefail
+          cd "$SRC"
+          if [ -n "$SIGNING_KEYS_B64" ]; then
+            mkdir -p vendor/lineage-priv/keys
+            printf '%s' "$SIGNING_KEYS_B64" \
+              | base64 -d | tar -xz -C vendor/lineage-priv/keys
+          fi
+          if [ -f vendor/lineage-priv/keys/avb.pem ]; then
+            echo "PIANO_AVB_KEY_PATH=vendor/lineage-priv/keys/avb.pem" >> "$GITHUB_ENV"
+          fi
+          if [ -d vendor/lineage-priv/keys ]; then
+            ls -l vendor/lineage-priv/keys
+          else
+            echo "No release keys, the AOSP test key will be used."
+          fi
+
+      - name: Build
+        env:
+          ROM: ${{ inputs.rom }}
+          VARIANT: ${{ inputs.variant }}
+          LUNCH: ${{ inputs.lunch }}
+          RELEASE_TYPE: ${{ inputs.release_type }}
+          BUILD_ENV: ${{ inputs.build_env }}
+          CCACHE_DIR: ${{ vars.CCACHE_DIR }}
+        run: |
+          set -eo pipefail
+          cd "$SRC"
+          if [ -n "$CCACHE_DIR" ]; then
+            export USE_CCACHE=1
+            export CCACHE_DIR
+            export CCACHE_EXEC="$(command -v ccache || true)"
+          fi
+          if [ -n "$BUILD_ENV" ]; then
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                export "$line"
+              fi
+            done <<< "$BUILD_ENV"
+          fi
+          source build/envsetup.sh
+          export LINEAGE_BUILDTYPE="$RELEASE_TYPE"
+          # Picked up by device.mk to build lineage.updater.uri.
+          export PIANO_OTA_ROM="$ROM"
+          export PIANO_OTA_VARIANT="$VARIANT"
+          lunch "$LUNCH"
+          mka bacon
+
+      - name: Publish to SourceForge
+        if: inputs.upload
+        env:
+          SF_USER: ${{ vars.SF_USER }}
+          SF_PROJECT: ${{ vars.SF_PROJECT || 'piano-ota' }}
+          SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
+          ROM: ${{ inputs.rom }}
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          set -eo pipefail
+          if [ -z "$SF_USER" ] || [ -z "$SF_SSH_KEY" ]; then
+            echo "Set the SF_USER variable and the SF_SSH_KEY secret first." >&2
+            exit 1
+          fi
+          cd "$SRC"
+          ZIP=$(ls -t out/target/product/"$DEVICE"/*.zip \
+            | grep -vE -- '(-img|-target_files|_images)\.zip$' | head -1)
+          NAME=$(basename "$ZIP")
+          REMOTE="/home/frs/project/$SF_PROJECT/$VARIANT/$ROM"
+
+          KEY="$RUNNER_TEMP/sf_key"
+          install -m 600 /dev/null "$KEY"
+          printf '%s\n' "$SF_SSH_KEY" > "$KEY"
+          SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new"
+          $SSH "$SF_USER@frs.sourceforge.net" "mkdir -p '$REMOTE'"
+          rsync -e "$SSH" -avP \
+            --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
+            "$ZIP" "$SF_USER@frs.sourceforge.net:$REMOTE/"
+
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          echo "URL=https://downloads.sourceforge.net/project/$SF_PROJECT/$VARIANT/$ROM/$NAME" >> "$GITHUB_ENV"
+          echo "UPLOADED=1" >> "$GITHUB_ENV"
+
+      - name: Update the OTA feed
+        if: inputs.upload
+        env:
+          GH_TOKEN: ${{ secrets.OTA_TOKEN }}
+          ROM: ${{ inputs.rom }}
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          set -eo pipefail
+          cd "$SRC"
+          prop() {
+            for f in out/target/product/"$DEVICE"/system/build.prop \
+                     out/target/product/"$DEVICE"/product/build.prop; do
+              if [ -f "$f" ]; then
+                sed -n "s/^$1=//p" "$f" | tail -1
+              fi
+            done | head -1
+          }
+
+          TYPE=$(prop ro.lineage.releasetype)
+          TYPE=${TYPE:-${{ inputs.release_type }}}
+          VERSION=$(prop ro.lineage.build.version)
+          VERSION=${VERSION:-24.0}
+          SDK=$(prop ro.build.version.sdk)
+          SDK=${SDK:-37}
+          PATCH=$(prop ro.build.version.security_patch)
+          TS=$(prop ro.build.date.utc)
+
+          git clone --depth 1 "https://github.com/$OTA_REPO" "$RUNNER_TEMP/ota"
+          args=(--zip "$ZIP" --url "$URL" --type "$TYPE" --version "$VERSION"
+                --sdk "$SDK" --datetime "$TS")
+          if [ -n "$PATCH" ]; then
+            args+=(--patch "$PATCH")
+          fi
+          python3 "$RUNNER_TEMP/ota/tools/ota.py" entry "${args[@]}" \
+            > "$RUNNER_TEMP/entry.json"
+          cat "$RUNNER_TEMP/entry.json"
+
+          ENTRY="$RUNNER_TEMP/entry.json"
+          gh api --method POST "repos/$OTA_REPO/dispatches" \
+            -f event_type=piano-release \
+            -f "client_payload[variant]=$VARIANT" \
+            -f "client_payload[rom]=$ROM" \
+            -f "client_payload[url]=$(jq -r '.files[0].url' "$ENTRY")" \
+            -f "client_payload[filename]=$(jq -r '.files[0].filename' "$ENTRY")" \
+            -f "client_payload[sha256]=$(jq -r '.files[0].sha256' "$ENTRY")" \
+            -F "client_payload[size]=$(jq -r '.files[0].size' "$ENTRY")" \
+            -F "client_payload[datetime]=$(jq -r '.datetime' "$ENTRY")" \
+            -F "client_payload[sdk]=$(jq -r '.files[0].os_sdk_level' "$ENTRY")" \
+            -f "client_payload[patch]=$(jq -r '.files[0].os_patch_level // ""' "$ENTRY")" \
+            -f "client_payload[ranges]=$(jq -r '.files[0].ota_property_files // ""' "$ENTRY")" \
+            -f "client_payload[type]=$(jq -r '.type' "$ENTRY")" \
+            -f "client_payload[version]=$(jq -r '.version' "$ENTRY")"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### LineageOS 24 for piano"
+            echo
+            echo "- ROM / variant: \`${{ inputs.rom }}\` / \`${{ inputs.variant }}\`"
+            echo "- Build type: \`${{ inputs.release_type }}\`"
+            echo "- Zip: \`${ZIP:-not built}\`"
+            echo "- Uploaded to SourceForge: \`${UPLOADED:-no}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
